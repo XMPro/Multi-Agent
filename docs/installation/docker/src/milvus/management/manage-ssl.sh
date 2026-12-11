@@ -18,11 +18,15 @@ case "$COMMAND" in
         ;;
     enable)
         sed -i 's/ENABLE_SSL=false/ENABLE_SSL=true/' .env
-        print_color "$GREEN" "SSL enabled. Restart: docker-compose restart"
+        # Attu forces TLS when ATTU_ROOT_CERT_PATH is set; see the attu service in docker-compose.yml
+        sed -i -e '/^ATTU_[A-Z_]*_PATH=/d' .env
+        printf 'ATTU_ROOT_CERT_PATH=/app/tls/ca.pem\nATTU_PRIVATE_KEY_PATH=/app/tls/client.key\nATTU_CERT_CHAIN_PATH=/app/tls/client.pem\n' >> .env
+        print_color "$GREEN" "SSL enabled. Apply: docker-compose restart && docker-compose up -d attu (recreates Attu so it reads the new ATTU_* paths)"
         ;;
     disable)
         sed -i 's/ENABLE_SSL=true/ENABLE_SSL=false/' .env
-        print_color "$GREEN" "SSL disabled. Restart: docker-compose restart"
+        sed -i -e 's#^\(ATTU_[A-Z_]*_PATH\)=.*#\1=#' .env
+        print_color "$GREEN" "SSL disabled. Apply: docker-compose restart && docker-compose up -d attu (recreates Attu so it reads the new ATTU_* paths)"
         ;;
     *) echo "Usage: $0 {status|enable|disable}"; exit 1 ;;
 esac

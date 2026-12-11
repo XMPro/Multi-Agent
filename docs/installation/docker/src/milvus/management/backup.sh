@@ -1,6 +1,9 @@
 #!/bin/bash
 # =================================================================
 # Milvus Backup Script (Linux)
+# Backs up the Milvus data volumes (milvus-etcd-data, milvus-minio-data,
+# milvus-standalone-data) to milvus-data/backups/<name>.tar.gz.
+# The stack is stopped during the backup so etcd, MinIO and Milvus match.
 # =================================================================
 
 set -euo pipefail
@@ -21,14 +24,24 @@ print_color "$CYAN" "===========================================================
 
 mkdir -p "$BACKUP_PATH"
 
-if ! docker-compose ps | grep -q "Up"; then
-    print_color "$YELLOW" "Starting Milvus for backup..."
-    docker-compose up -d
-    sleep 10
-fi
+print_color "$YELLOW" "Stopping Milvus for a consistent backup..."
+docker-compose stop
 
 echo "Creating backup: $BACKUP_NAME"
-tar -czf "$BACKUP_PATH/$BACKUP_NAME.tar.gz" -C milvus-data milvus etcd minio 2>/dev/null
+# The volumes live inside Docker, so a one-off container of the standalone service (it has tar)
+# archives them. Same layout as before the move to volumes: etcd/, minio/, milvus/ at the top.
+status=0
+docker-compose run --rm --no-deps -T \
+    -v milvus-etcd-data:/v/etcd -v milvus-minio-data:/v/minio -v milvus-standalone-data:/v/milvus \
+    -v "$(pwd)/milvus-data/backups:/backup" --entrypoint bash standalone \
+    -c "tar -czf '/backup/$BACKUP_NAME.tar.gz' -C /v etcd minio milvus" || status=$?
+
+docker-compose up -d
+
+if [ "$status" -ne 0 ]; then
+    print_color "$RED" "Backup FAILED (tar exit code $status). Services were restarted."
+    exit 1
+fi
 
 SIZE=$(du -h "$BACKUP_PATH/$BACKUP_NAME.tar.gz" | cut -f1)
 print_color "$GREEN" "Backup created: $BACKUP_PATH/$BACKUP_NAME.tar.gz ($SIZE)"

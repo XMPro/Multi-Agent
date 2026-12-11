@@ -147,7 +147,8 @@ fi
 
 # Create directories
 echo "Creating directory structure..."
-DIRECTORIES=("milvus-data" "milvus-data/backups" "milvus-data/etcd" "milvus-data/milvus" "milvus-data/minio" "tls")
+# etcd, MinIO and Milvus data are Docker named volumes (see docker-compose.yml); only backups live here
+DIRECTORIES=("milvus-data" "milvus-data/backups" "tls")
 for dir in "${DIRECTORIES[@]}"; do
     mkdir -p "$dir"
     print_color "$GREEN" "Created directory: $dir"
@@ -400,6 +401,13 @@ MINIO_SECRET_KEY=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9_-' | head -c 32)
 print_color "$GREEN" "MinIO Access Key: $MINIO_ACCESS_KEY"
 print_color "$GREEN" "MinIO Secret Key: $MINIO_SECRET_KEY"
 
+# Attu cert paths only when SSL is on; see the attu service in docker-compose.yml
+if [ "$ENABLE_SSL" = true ]; then
+    ATTU_CA=/app/tls/ca.pem; ATTU_KEY=/app/tls/client.key; ATTU_CHAIN=/app/tls/client.pem
+else
+    ATTU_CA=; ATTU_KEY=; ATTU_CHAIN=
+fi
+
 # Create .env file
 echo "Creating configuration files..."
 cat > .env << EOF
@@ -410,6 +418,10 @@ MILVUS_ROOT_PASSWORD=$PASSWORD
 # SSL Configuration
 ENABLE_SSL=$ENABLE_SSL
 SSL_DOMAIN=$DOMAIN
+# Attu client TLS to Milvus: set only when SSL is enabled (Attu forces TLS when ATTU_ROOT_CERT_PATH is set)
+ATTU_ROOT_CERT_PATH=$ATTU_CA
+ATTU_PRIVATE_KEY_PATH=$ATTU_KEY
+ATTU_CERT_CHAIN_PATH=$ATTU_CHAIN
 
 # Milvus Ports
 MILVUS_PORT=19530
@@ -506,8 +518,8 @@ EOF
             print_color "$YELLOW" "SSL will be disabled for this installation"
             ENABLE_SSL=false
             
-            # Update .env file to disable SSL
-            sed -i 's/ENABLE_SSL=true/ENABLE_SSL=false/' .env
+            # Update .env file to disable SSL (and Attu's cert paths, which would point at missing files)
+            sed -i -e 's/ENABLE_SSL=true/ENABLE_SSL=false/' -e 's#^\(ATTU_[A-Z_]*_PATH\)=.*#\1=#' .env
         fi
     fi
 fi
@@ -625,14 +637,14 @@ events {
 }
 
 http {
-    upstream attu {
-        server attu:3000;
-    }
-
-    # Milvus HTTP API upstream for CORS proxy
-    upstream milvus {
-        server standalone:8080;
-    }
+    # Resolve attu and standalone per request through Docker's embedded DNS (127.0.0.11) instead of
+    # static upstream blocks. With static upstreams nginx resolves the names once at startup and exits with
+    # "host not found in upstream" when a container is down, so it crash-looped whenever Milvus was stopped.
+    # With a variable in proxy_pass nginx starts anyway and returns 502 until the backend is back.
+    # https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass
+    # https://nginx.org/en/docs/http/ngx_http_core_module.html#resolver
+    # valid=10s re-resolves soon after a container is recreated with a new IP; ipv6=off as the network is IPv4.
+    resolver 127.0.0.11 valid=10s ipv6=off;
 
     # Map to handle CORS origin dynamically
     map $http_origin $cors_origin {
@@ -657,7 +669,8 @@ http {
         ssl_prefer_server_ciphers on;
         
         location / {
-            proxy_pass http://attu;
+            set $attu_upstream attu:3000;
+            proxy_pass http://$attu_upstream;
             proxy_set_header Host $host;
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -699,7 +712,8 @@ http {
             }
             
             # Proxy to Milvus HTTPS HTTP API
-            proxy_pass https://milvus;
+            set $milvus_upstream standalone:8080;
+            proxy_pass https://$milvus_upstream;
             proxy_ssl_verify off;
             proxy_ssl_server_name on;
             proxy_http_version 1.1;
@@ -719,14 +733,14 @@ events {
 }
 
 http {
-    upstream attu {
-        server attu:3000;
-    }
-
-    # Milvus HTTP API upstream for CORS proxy
-    upstream milvus {
-        server standalone:8080;
-    }
+    # Resolve attu and standalone per request through Docker's embedded DNS (127.0.0.11) instead of
+    # static upstream blocks. With static upstreams nginx resolves the names once at startup and exits with
+    # "host not found in upstream" when a container is down, so it crash-looped whenever Milvus was stopped.
+    # With a variable in proxy_pass nginx starts anyway and returns 502 until the backend is back.
+    # https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass
+    # https://nginx.org/en/docs/http/ngx_http_core_module.html#resolver
+    # valid=10s re-resolves soon after a container is recreated with a new IP; ipv6=off as the network is IPv4.
+    resolver 127.0.0.11 valid=10s ipv6=off;
 
     # Map to handle CORS origin dynamically
     map $http_origin $cors_origin {
@@ -739,7 +753,8 @@ http {
         listen 80;
         
         location / {
-            proxy_pass http://attu;
+            set $attu_upstream attu:3000;
+            proxy_pass http://$attu_upstream;
             proxy_set_header Host $host;
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -775,7 +790,8 @@ http {
             }
             
             # Proxy to Milvus HTTP API
-            proxy_pass http://milvus;
+            set $milvus_upstream standalone:8080;
+            proxy_pass http://$milvus_upstream;
             proxy_http_version 1.1;
             proxy_set_header Host $host;
             proxy_set_header X-Real-IP $remote_addr;

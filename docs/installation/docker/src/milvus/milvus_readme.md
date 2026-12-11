@@ -181,7 +181,7 @@ This Docker Compose setup runs a complete Milvus vector database stack on a sing
 **Data stored:** Collection definitions, user permissions, system state  
 **Version:** v3.6.5 (Latest stable - better memory usage than v3.5)  
 **Resources:** 1 CPU, 2GB RAM limit  
-**Data location:** `./milvus-data/etcd/`
+**Data location:** Docker volume `milvus-etcd-data`
 
 ---
 
@@ -196,7 +196,7 @@ This Docker Compose setup runs a complete Milvus vector database stack on a sing
 **Data stored:** Vector embeddings, index files, write-ahead logs  
 **Version:** latest (stable and well-maintained)  
 **Resources:** 1 CPU, 2GB RAM limit  
-**Data location:** `./milvus-data/minio/`  
+**Data location:** Docker volume `milvus-minio-data`  
 **Credentials:** Auto-generated during installation (saved in .env and CREDENTIALS.txt)
 
 ---
@@ -215,7 +215,7 @@ This Docker Compose setup runs a complete Milvus vector database stack on a sing
 
 **Version:** v2.6.3 (Latest stable with Storage Format V2, JSON improvements)  
 **Resources:** 4 CPU, 8GB RAM limit (this is the workhorse)  
-**Data location:** `./milvus-data/milvus/`
+**Data location:** Docker volume `milvus-standalone-data`
 
 ---
 
@@ -242,12 +242,13 @@ C:\Docker\milvus\
 ├── .env              			# Environment variables for secrets
 ├── backup.ps1                  # Backup script
 ├── restore.ps1                 # Restore script
-└── milvus-data\                # All persistent data lives here
-    ├── etcd\                   # Metadata & configuration
-    ├── minio\                  # Vector data & indexes
-    ├── milvus\                 # Milvus internal state
+└── milvus-data\
     └── backups\                # Your backup storage
 ```
+
+etcd, MinIO and Milvus data live on Docker named volumes (`milvus-etcd-data`, `milvus-minio-data`, `milvus-standalone-data`), not in folders: Windows folder mounts are slow and etcd is sensitive to disk write latency. `docker-compose down` keeps them; `docker-compose down -v` deletes them.
+
+**Upgrading an install that still has `milvus-data\etcd`, `minio` and `milvus` folders:** after updating `docker-compose.yml`, run `management\migrate-to-volumes.ps1` (or `.sh`) once. It stops the stack, copies each folder into its volume, checks every file's md5, refuses if a volume already has data, and starts the stack again. The old folders are left for you to delete once Milvus is verified.
 
 ---
 
@@ -260,12 +261,11 @@ powershell -ExecutionPolicy Bypass -File .\backup.ps1
 
 **What it does:**
 1. Stops all Milvus services (ensures data consistency)
-2. Creates timestamped backup: `milvus-data\backups\yyyyMMdd_HHmmss\`
-3. Backs up:
+2. Creates timestamped backup: `milvus-data\backups\yyyyMMdd_HHmmss\volumes.tar.gz`, archived from the three volumes by a one-off `standalone` container, with these inside:
    - `etcd/` - All collection schemas and metadata
    - `minio/` - All vector data and indexes
    - `milvus/` - Milvus internal state
-   - `docker-compose.yml` - Configuration
+   - plus `docker-compose.yml` - Configuration
 4. Restarts services
 
 **Expected downtime:** Depends on data size (typically 30 seconds to 5 minutes)
@@ -282,7 +282,7 @@ powershell -ExecutionPolicy Bypass -File .\restore.ps1
 2. Requires typing "yes" for safety
 3. Creates automatic rollback backup (named `timestamp_ROLLBACK`)
 4. Stops services
-5. Restores all data from selected backup
+5. Empties the three volumes and restores them from the selected backup (`volumes.tar.gz`, or the `etcd`, `minio` and `milvus` folders of a backup made before the move to volumes)
 6. Optionally restores configuration files
 7. Restarts services
 
@@ -331,7 +331,9 @@ Create a scheduled task to run backups automatically:
 ### Health Checks
 - Containers wait for dependencies to be healthy before starting
 - Prevents startup race conditions
-- Auto-restarts on failure with `restart: unless-stopped`
+- Auto-restarts on failure with `restart: unless-stopped` (Milvus too: it exits by design when it loses etcd, and it now keeps retrying until etcd is back, also after Docker restarts)
+- MinIO's healthcheck probes its liveness endpoint `/minio/health/live`, so Milvus waits for a MinIO that is really serving
+- The Attu nginx proxy resolves `attu` and `standalone` per request, so it stays up and returns 502 while Milvus or Attu is down, and recovers on its own once they are back
 
 ### Resource Limits
 - Prevents any single container from eating all system resources
@@ -432,6 +434,7 @@ docker-compose up -d
 ### Attu won't connect
 - Ensure Milvus is healthy first
 - Check connection string in Attu UI matches `milvus-standalone:19530`
+- `ENOENT: no such file or directory, open '/app/tls/ca.pem'`: Attu is set to use TLS but the certificates don't exist. Attu uses TLS whenever `ATTU_ROOT_CERT_PATH` is set in `.env`; it should be empty when `ENABLE_SSL=false` (the install and manage-ssl scripts set it), then run `docker compose up -d attu`
 
 ### Restore failed
 - Check if backup directory exists and contains all folders
@@ -471,7 +474,6 @@ docker-compose logs -f attu
 
 # Remove everything and start fresh
 docker-compose down -v
-rm -rf milvus-data/*
 docker-compose up -d
 
 ```

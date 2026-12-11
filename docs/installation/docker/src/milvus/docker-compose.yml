@@ -7,7 +7,7 @@ services:
       - ETCD_AUTO_COMPACTION_RETENTION=1000
       - ETCD_QUOTA_BACKEND_BYTES=4294967296
     volumes:
-      - ./milvus-data/etcd:/etcd
+      - etcd-data:/etcd
     command: ["etcd", "-advertise-client-urls=http://etcd:2379", "-listen-client-urls=http://0.0.0.0:2379", "--data-dir=/etcd"]
     restart: unless-stopped
     networks:
@@ -38,7 +38,7 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
     volumes:
-      - ./milvus-data/minio:/minio_data
+      - minio-data:/minio_data
     command: minio server /minio_data --console-address ":9001"
     ports:
       - "9000:9000"
@@ -47,7 +47,11 @@ services:
     networks:
       - milvus-internal
     healthcheck:
-      test: ["CMD", "true"]
+      # Real liveness probe (was "true", which always passed and made depends_on service_healthy meaningless).
+      # MinIO's documented liveness endpoint is /minio/health/live (200 = online):
+      # https://docs.min.io/enterprise/aistor-object-store/operations/monitoring/healthcheck-probe/
+      # Current MinIO images have no curl, wget, mc or grep, so the probe uses bash's /dev/tcp and a builtin match.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /minio/health/live HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && read -r s <&3 && [[ $$s == *' 200 '* ]]"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -79,7 +83,7 @@ services:
       COMMON_SECURITY_DEFAULTROOTPASSWORD: ${MILVUS_ROOT_PASSWORD:-Milvus}
       PROXY_GRPC_SERVERADDRESS: ""
     volumes:
-      - ./milvus-data/milvus:/var/lib/milvus
+      - milvus-data:/var/lib/milvus
       - ./user.yaml:/milvus/configs/user.yaml
       - ./tls:/milvus/tls:ro
     ports:
@@ -91,7 +95,12 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
-    restart: on-failure:5
+    # Was on-failure:5. Milvus exits by design when it loses its etcd session, so a Docker engine stall or
+    # an etcd restart can use up 5 retries in minutes, after which Docker gives up for good. on-failure also
+    # "doesn't restart the container if the daemon restarts", so Milvus stayed down after Docker came back.
+    # unless-stopped keeps retrying with Docker's growing restart delay, like etcd, minio and attu.
+    # https://docs.docker.com/engine/containers/start-containers-automatically/
+    restart: unless-stopped
     healthcheck:
       # Note: Management port 9091 uses HTTP even when TLS is enabled on gRPC port 19530
       # The /healthz endpoint is for internal monitoring and does not use TLS
@@ -119,9 +128,13 @@ services:
     image: zilliz/attu:v2.6
     environment:
       MILVUS_URL: standalone:19530
-      ROOT_CERT_PATH: /app/tls/ca.pem
-      PRIVATE_KEY_PATH: /app/tls/client.key
-      CERT_CHAIN_PATH: /app/tls/client.pem
+      # Attu v2.6 forces TLS to Milvus whenever ROOT_CERT_PATH is non-empty (dist/src/milvus/milvus.service.js),
+      # so hard-coded paths broke every Attu login when SSL is off and ./tls is empty
+      # ("ENOENT: no such file or directory, open '/app/tls/ca.pem'"). They now come from .env, which
+      # install and manage-ssl fill in only when SSL is enabled. SERVER_NAME is only read when they are set.
+      ROOT_CERT_PATH: ${ATTU_ROOT_CERT_PATH:-}
+      PRIVATE_KEY_PATH: ${ATTU_PRIVATE_KEY_PATH:-}
+      CERT_CHAIN_PATH: ${ATTU_CERT_CHAIN_PATH:-}
       SERVER_NAME: ${SSL_DOMAIN:-localhost}
     volumes:
       - ./tls:/app/tls:ro
@@ -157,6 +170,20 @@ services:
       options:
         max-size: "100m"
         max-file: "3"
+
+# Data lives on Docker named volumes, not host folders. Docker Desktop: "Performance is much higher
+# when files are bind-mounted from the Linux filesystem" and avoid mounts "from Windows"
+# (https://docs.docker.com/desktop/features/wsl/best-practices/), and etcd "is very sensitive to disk
+# write latency" (https://etcd.io/docs/v3.6/op-guide/hardware/). Fixed names so the management
+# scripts can find them. Back up with management/backup.*, not by copying a folder. Installs that
+# still have data in milvus-data/etcd, minio and milvus: run management/migrate-to-volumes.* once.
+volumes:
+  etcd-data:
+    name: milvus-etcd-data
+  minio-data:
+    name: milvus-minio-data
+  milvus-data:
+    name: milvus-standalone-data
 
 networks:
   milvus-internal:

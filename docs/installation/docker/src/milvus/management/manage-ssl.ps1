@@ -1,15 +1,22 @@
 # =================================================================
 # Milvus SSL Certificate Management Script
+#
+# Works on the layout install.ps1 creates:
+#   tls\               ca.pem, ca.key, server.pem, server.key, client.pem, client.key
+#                      (mounted into Milvus at /milvus/tls, nginx at /etc/nginx/ssl, Attu at /app/tls)
+#   user.yaml          Milvus TLS: common.security.tlsMode and the tls: block
+#   nginx.conf         generated from management\templates\nginx-http.conf or nginx-https.conf
+#   .env               ENABLE_SSL, SSL_DOMAIN and Attu's ATTU_*_PATH cert paths
+# Runs on Windows PowerShell 5.1 and PowerShell 7.
 # =================================================================
 
 param(
-    [ValidateSet("generate", "enable", "disable", "status", "renew", "install-ca")]
+    [ValidateSet("generate", "install-ca", "enable", "disable", "status", "renew")]
     [string]$Action = "",
-    
-    [string]$Domain = "localhost",
+
+    [string]$Domain = "",
     [int]$ValidDays = 365,
     [string]$CACertPath = "",
-    [string]$CAKeyPath = "",
     [string]$ServerCertPath = "",
     [string]$ServerKeyPath = "",
     [switch]$Force = $false
@@ -24,506 +31,337 @@ if (-not $Action) {
     Write-Host "Usage: .\manage-ssl.ps1 <action> [options]" -ForegroundColor White
     Write-Host ""
     Write-Host "Actions:" -ForegroundColor Cyan
-    Write-Host "  generate      Generate new self-signed SSL certificates" -ForegroundColor White
-    Write-Host "  install-ca    Install CA-provided SSL certificates" -ForegroundColor White
-    Write-Host "  enable        Enable SSL in Milvus" -ForegroundColor White
-    Write-Host "  disable       Disable SSL in Milvus" -ForegroundColor White
-    Write-Host "  status        Show SSL certificate status" -ForegroundColor White
-    Write-Host "  renew         Renew existing SSL certificates" -ForegroundColor White
+    Write-Host "  generate      Generate a self-signed CA plus server and client certificates in tls\" -ForegroundColor White
+    Write-Host "  install-ca    Install certificates you already have into tls\" -ForegroundColor White
+    Write-Host "  enable        Turn SSL on (Milvus TLS, nginx HTTPS, Attu TLS) and apply it" -ForegroundColor White
+    Write-Host "  disable       Turn SSL off and apply it (certificates are kept)" -ForegroundColor White
+    Write-Host "  status        Show certificates, expiry and what is switched on" -ForegroundColor White
+    Write-Host "  renew         Re-issue server and client certificates from the existing CA" -ForegroundColor White
     Write-Host ""
     Write-Host "Parameters:" -ForegroundColor Cyan
-    Write-Host "  -Domain         Certificate domain name (default: localhost)" -ForegroundColor White
-    Write-Host "  -ValidDays      Certificate validity in days (default: 365)" -ForegroundColor White
-    Write-Host "  -CACertPath     Path to CA certificate file (for install-ca)" -ForegroundColor White
-    Write-Host "  -CAKeyPath      Path to CA private key file (for install-ca)" -ForegroundColor White
-    Write-Host "  -ServerCertPath Path to server certificate file (for install-ca)" -ForegroundColor White
-    Write-Host "  -ServerKeyPath  Path to server private key file (for install-ca)" -ForegroundColor White
-    Write-Host "  -Force          Overwrite existing certificates without prompting" -ForegroundColor White
+    Write-Host "  -Domain         Certificate domain name (default: SSL_DOMAIN in .env, else localhost)" -ForegroundColor White
+    Write-Host "  -ValidDays      Server and client certificate validity in days (default: 365)" -ForegroundColor White
+    Write-Host "  -CACertPath     CA certificate that signed the server certificate (install-ca, required)" -ForegroundColor White
+    Write-Host "  -ServerCertPath Server certificate, PEM (install-ca, required)" -ForegroundColor White
+    Write-Host "  -ServerKeyPath  Server private key, PEM (install-ca, required)" -ForegroundColor White
+    Write-Host "  -Force          Overwrite existing certificates" -ForegroundColor White
     Write-Host ""
     Write-Host "Examples:" -ForegroundColor Cyan
-    Write-Host "  # Generate self-signed certificates" -ForegroundColor Gray
-    Write-Host "  .\manage-ssl.ps1 generate" -ForegroundColor Gray
     Write-Host "  .\manage-ssl.ps1 generate -Domain 'milvus.company.com' -ValidDays 730" -ForegroundColor Gray
-    Write-Host ""
-    Write-Host "  # Install CA-provided certificates" -ForegroundColor Gray
-    Write-Host "  .\manage-ssl.ps1 install-ca -ServerCertPath 'C:\certs\server.crt' -ServerKeyPath 'C:\certs\server.key'" -ForegroundColor Gray
     Write-Host "  .\manage-ssl.ps1 install-ca -CACertPath 'C:\certs\ca.crt' -ServerCertPath 'C:\certs\server.crt' -ServerKeyPath 'C:\certs\server.key'" -ForegroundColor Gray
-    Write-Host ""
-    Write-Host "  # Management commands" -ForegroundColor Gray
     Write-Host "  .\manage-ssl.ps1 enable" -ForegroundColor Gray
     Write-Host "  .\manage-ssl.ps1 status" -ForegroundColor Gray
-    Write-Host "  .\manage-ssl.ps1 renew -Force" -ForegroundColor Gray
     Write-Host ""
     Write-Host "==================================================================" -ForegroundColor Cyan
     exit 0
 }
 
-# Change to parent directory (milvus folder)
-Set-Location ..
+# Work in the milvus folder (the parent of management\) whatever the current directory is
+$Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$TlsDir = Join-Path $Root "tls"
+$EnvFile = Join-Path $Root ".env"
+$UserYaml = Join-Path $Root "user.yaml"
+$NginxConf = Join-Path $Root "nginx.conf"
+$TemplateDir = Join-Path $PSScriptRoot "templates"
+Push-Location $Root
 
-# Check if Docker is available
+# .NET file calls resolve relative paths against the process directory, not the PowerShell location,
+# so every path above is absolute. Files are written as UTF-8 without a BOM (docker compose and nginx
+# read them; Windows PowerShell 5.1's Set-Content would write ANSI and Out-File a BOM).
+$Utf8NoBom = New-Object System.Text.UTF8Encoding $false
+function Read-Text([string]$Path) { return [System.IO.File]::ReadAllText($Path) }
+function Write-Text([string]$Path, [string]$Text) { [System.IO.File]::WriteAllText($Path, $Text, $Utf8NoBom) }
+
+function Exit-Script([int]$Code) {
+    Pop-Location
+    exit $Code
+}
+
 function Test-Docker {
+    docker version *> $null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Docker is not available! Please ensure Docker Desktop is running." -ForegroundColor Red
+        return $false
+    }
+    return $true
+}
+
+# Reads KEY=value from .env, or "" when the key is missing
+function Get-EnvValue([string]$Key) {
+    if (-not (Test-Path $EnvFile)) { return "" }
+    $m = [regex]::Match((Read-Text $EnvFile), "(?m)^$Key=([^\r\n]*)")
+    if ($m.Success) { return $m.Groups[1].Value }
+    return ""
+}
+
+# Sets KEY=value in .env, replacing the line or appending it, keeping the file's line endings
+function Set-EnvValue([string]$Key, [string]$Value) {
+    $Text = Read-Text $EnvFile
+    $NL = "`n"
+    if ($Text -match "`r`n") { $NL = "`r`n" }
+    if ([regex]::IsMatch($Text, "(?m)^$Key=")) {
+        # A match evaluator, so a value containing $ is never read as a regex substitution
+        $Text = [regex]::Replace($Text, "(?m)^$Key=[^\r\n]*", { param($m) "$Key=$Value" })
+    } else {
+        $Text = $Text.TrimEnd("`r", "`n") + $NL + "$Key=$Value" + $NL
+    }
+    Write-Text $EnvFile $Text
+}
+
+# Runs openssl in the alpine/openssl image (the same image install.ps1 uses), working in tls\
+function Invoke-OpenSSL {
+    docker run --rm -v "${TlsDir}:/tls" -w /tls alpine/openssl @args
+    if ($LASTEXITCODE -ne 0) { throw "openssl $($args[0]) failed (exit code $LASTEXITCODE)" }
+}
+
+# Issues server.pem/server.key and client.pem/client.key from tls\ca.pem and tls\ca.key.
+# Same extensions as install.ps1: the server certificate covers $Domain, localhost, 127.0.0.1 and
+# "standalone" (the name nginx and Attu use to reach Milvus inside the Docker network).
+function New-LeafCertificates([string]$CertDomain, [int]$Days) {
+    $ServerExt = "[v3_req]`nbasicConstraints = CA:FALSE`nkeyUsage = nonRepudiation, digitalSignature, keyEncipherment`nextendedKeyUsage = serverAuth`nsubjectAltName = @alt_names`n[alt_names]`nDNS.1 = $CertDomain`nDNS.2 = localhost`nDNS.3 = standalone`nIP.1 = 127.0.0.1`n"
+    $ClientExt = "[v3_req_client]`nbasicConstraints = CA:FALSE`nkeyUsage = digitalSignature, keyEncipherment`nextendedKeyUsage = clientAuth`n"
+    Write-Text (Join-Path $TlsDir "server-ext.cnf") $ServerExt
+    Write-Text (Join-Path $TlsDir "client-ext.cnf") $ClientExt
     try {
-        docker version | Out-Null
-        return $true
-    } catch {
-        Write-Host "Docker is not available!" -ForegroundColor Red
-        Write-Host "Please ensure Docker Desktop is running." -ForegroundColor Yellow
+        Invoke-OpenSSL genrsa -out server.key 2048
+        Invoke-OpenSSL req -new -key server.key -subj "/O=Milvus/CN=$CertDomain" -out server.csr
+        Invoke-OpenSSL x509 -req -days $Days -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out server.pem -extfile server-ext.cnf -extensions v3_req
+        Invoke-OpenSSL genrsa -out client.key 2048
+        Invoke-OpenSSL req -new -key client.key -subj "/O=Milvus/CN=attu" -out client.csr
+        Invoke-OpenSSL x509 -req -days $Days -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out client.pem -extfile client-ext.cnf -extensions v3_req_client
+    } finally {
+        Remove-Item (Join-Path $TlsDir "*.csr"), (Join-Path $TlsDir "*.srl"), (Join-Path $TlsDir "*.cnf") -ErrorAction SilentlyContinue
+    }
+}
+
+# Copies tls\ to tls\backup-<timestamp>\ before certificates are replaced
+function Backup-Certificates {
+    $Existing = Get-ChildItem -Path $TlsDir -File -ErrorAction SilentlyContinue
+    if (-not $Existing) { return }
+    $BackupDir = Join-Path $TlsDir "backup-$(Get-Date -Format 'yyyyMMdd_HHmmss')"
+    New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
+    $Existing | Copy-Item -Destination $BackupDir
+    Write-Host "Existing certificates backed up to: $BackupDir" -ForegroundColor Green
+}
+
+# Milvus TLS lives in user.yaml, in the same form install.ps1 writes with SSL on:
+#   common:
+#     security:
+#       tlsMode: 1          (one-way TLS: clients verify the server, no client certificate needed)
+#   tls:
+#     serverPemPath / serverKeyPath / caPemPath under /milvus/tls
+# https://milvus.io/docs/tls.md
+# Only common.security.tlsMode and the top-level tls: block are touched; any other keys under
+# common: or common.security: (for example authorizationEnabled) are left as they are.
+function Set-MilvusTls([bool]$On) {
+    $Lines = New-Object System.Collections.Generic.List[string]
+    $Section = ""; $InSecurity = $false; $InTls = $false
+    foreach ($Line in ((Read-Text $UserYaml) -replace "`r`n", "`n").TrimEnd("`n").Split("`n")) {
+        if ($Line -match "^\S") { $Section = ($Line -split ":", 2)[0]; $InSecurity = $false; $InTls = ($Line -match "^tls:\s*$") }
+        elseif ($Section -eq "common" -and $Line -match "^  \S") { $InSecurity = ($Line -match "^  security:\s*$") }
+        if ($InTls) { continue }
+        if ($InSecurity -and $Line -match "^    tlsMode:") { continue }
+        $Lines.Add($Line)
+    }
+    # Drop a "  security:" left with no children
+    for ($i = $Lines.Count - 1; $i -ge 0; $i--) {
+        if ($Lines[$i] -match "^  security:\s*$" -and ($i -eq $Lines.Count - 1 -or $Lines[$i + 1] -notmatch "^    ")) { $Lines.RemoveAt($i) }
+    }
+    if ($On) {
+        $Common = $Lines.IndexOf("common:")
+        if ($Common -lt 0) { $Lines.Add("common:"); $Common = $Lines.Count - 1 }
+        $Security = -1
+        for ($i = $Common + 1; $i -lt $Lines.Count -and $Lines[$i] -notmatch "^\S"; $i++) {
+            if ($Lines[$i] -match "^  security:\s*$") { $Security = $i; break }
+        }
+        if ($Security -ge 0) {
+            $Lines.Insert($Security + 1, "    tlsMode: 1")
+        } else {
+            $Lines.Insert($Common + 1, "    tlsMode: 1")
+            $Lines.Insert($Common + 1, "  security:")
+        }
+        foreach ($l in "tls:", "  serverPemPath: /milvus/tls/server.pem", "  serverKeyPath: /milvus/tls/server.key", "  caPemPath: /milvus/tls/ca.pem") { $Lines.Add($l) }
+    }
+    Write-Text $UserYaml (($Lines -join "`n") + "`n")
+}
+
+function Write-NginxConfig([bool]$Https, [string]$ServerName) {
+    $Template = "nginx-http.conf"
+    if ($Https) { $Template = "nginx-https.conf" }
+    $Text = (Read-Text (Join-Path $TemplateDir $Template)).Replace("__SSL_DOMAIN__", $ServerName)
+    Write-Text $NginxConf $Text
+}
+
+# Applies the change. user.yaml and nginx.conf are mounted files, so Milvus and nginx are restarted
+# to re-read them; Attu's ATTU_* paths are environment variables, which "docker-compose restart"
+# keeps from before, so Attu is recreated with "up -d".
+function Apply-Changes {
+    Write-Host "Applying: restarting Milvus, then recreating Attu and restarting nginx..." -ForegroundColor Yellow
+    # Out-Host keeps compose's output out of this function's return value
+    docker-compose restart standalone | Out-Host
+    if ($LASTEXITCODE -ne 0) { Write-Host "docker-compose restart standalone failed" -ForegroundColor Red; return $false }
+    for ($i = 0; $i -lt 36; $i++) {
+        $Health = docker inspect --format "{{.State.Health.Status}}" milvus-standalone 2>$null
+        if ($Health -eq "healthy") { break }
+        Start-Sleep -Seconds 5
+    }
+    if ($Health -ne "healthy") {
+        Write-Host "Milvus is not healthy after 3 minutes (status: $Health). Check: docker-compose logs standalone" -ForegroundColor Red
         return $false
     }
+    docker-compose up -d | Out-Host
+    if ($LASTEXITCODE -ne 0) { Write-Host "docker-compose up -d failed, so Attu may still have its old TLS settings" -ForegroundColor Red; return $false }
+    docker-compose restart attu-nginx | Out-Host
+    if ($LASTEXITCODE -ne 0) { Write-Host "docker-compose restart attu-nginx failed" -ForegroundColor Red; return $false }
+    return $true
 }
 
-# Function to restart Milvus services to apply SSL changes
-function Restart-Milvus {
-    Write-Host "Restarting Milvus services to apply SSL changes..." -ForegroundColor Yellow
-    docker-compose restart
-    # restart keeps a container's old environment, so recreate Attu to pick up the ATTU_* paths from .env
-    docker-compose up -d attu
-    Start-Sleep -Seconds 15
-    Write-Host "Milvus services restarted" -ForegroundColor Green
+function Test-CertFiles {
+    foreach ($f in "ca.pem", "server.pem", "server.key") {
+        if (-not (Test-Path (Join-Path $TlsDir $f))) { return $false }
+    }
+    return $true
 }
 
-# Function to generate SSL certificates using Docker OpenSSL
-function Generate-SSLCertificates {
-    param([string]$Domain, [int]$ValidDays)
-    
-    Write-Host "Generating SSL certificates for domain: $Domain" -ForegroundColor White
-    Write-Host "Certificate validity: $ValidDays days" -ForegroundColor Gray
-    
-    # Create tls directory if it doesn't exist
-    if (-not (Test-Path "tls")) {
-        New-Item -ItemType Directory -Force -Path "tls" | Out-Null
-        Write-Host "Created directory: tls" -ForegroundColor Green
-    }
-    
-    try {
-        # This function is deprecated - certificates are now generated by install.ps1
-        Write-Host "Certificate generation is now handled by install.ps1" -ForegroundColor Yellow
-        Write-Host "Re-run the installer with SSL enabled to generate certificates." -ForegroundColor Cyan
-        return $false
-    } catch {
-        Write-Host "SSL certificate generation failed: $($_.Exception.Message)" -ForegroundColor Red
-        return $false
-    }
-}
+if (-not $Domain) { $Domain = Get-EnvValue "SSL_DOMAIN" }
+if (-not $Domain) { $Domain = "localhost" }
 
-# Function to install CA-provided certificates
-function Install-CACertificates {
-    param(
-        [string]$CACertPath,
-        [string]$CAKeyPath,
-        [string]$ServerCertPath,
-        [string]$ServerKeyPath
-    )
-    
-    Write-Host "Installing CA-provided SSL certificates..." -ForegroundColor White
-    
-    # Create certs directories if they don't exist
-    $CertDirs = @(
-        "certs", 
-        "certs\milvus", "certs\etcd", "certs\minio",
-        "certs\milvus\trusted", "certs\etcd\trusted", "certs\minio\trusted"
-    )
-    foreach ($Dir in $CertDirs) {
-        if (-not (Test-Path $Dir)) {
-            New-Item -ItemType Directory -Force -Path $Dir | Out-Null
-            Write-Host "Created directory: $Dir" -ForegroundColor Green
-        }
-    }
-    
-    try {
-        # Validate certificate files exist
-        if ($ServerCertPath -and -not (Test-Path $ServerCertPath)) {
-            throw "Server certificate file not found: $ServerCertPath"
-        }
-        if ($ServerKeyPath -and -not (Test-Path $ServerKeyPath)) {
-            throw "Server private key file not found: $ServerKeyPath"
-        }
-        if ($CACertPath -and -not (Test-Path $CACertPath)) {
-            throw "CA certificate file not found: $CACertPath"
-        }
-        if ($CAKeyPath -and -not (Test-Path $CAKeyPath)) {
-            throw "CA private key file not found: $CAKeyPath"
-        }
-        
-        # Copy server certificates to all service directories
-        if ($ServerCertPath -and $ServerKeyPath) {
-            Copy-Item -Path $ServerCertPath -Destination "certs\milvus\server.crt" -Force
-            Copy-Item -Path $ServerKeyPath -Destination "certs\milvus\server.key" -Force
-            Copy-Item -Path $ServerCertPath -Destination "certs\etcd\server.crt" -Force
-            Copy-Item -Path $ServerKeyPath -Destination "certs\etcd\server.key" -Force
-            Copy-Item -Path $ServerCertPath -Destination "certs\minio\server.crt" -Force
-            Copy-Item -Path $ServerKeyPath -Destination "certs\minio\server.key" -Force
-            Write-Host "Server certificates installed for all services" -ForegroundColor Green
-        }
-        
-        # Copy CA certificate to trusted directories
-        if ($CACertPath) {
-            Copy-Item -Path $CACertPath -Destination "certs\milvus\trusted\ca.crt" -Force
-            Copy-Item -Path $CACertPath -Destination "certs\etcd\trusted\ca.crt" -Force
-            Copy-Item -Path $CACertPath -Destination "certs\minio\trusted\ca.crt" -Force
-            Write-Host "CA certificate installed to all trusted directories" -ForegroundColor Green
-        }
-        
-        # Copy CA private key if provided (for certificate management)
-        if ($CAKeyPath) {
-            Copy-Item -Path $CAKeyPath -Destination "certs\ca.key" -Force
-            Write-Host "CA private key installed for certificate management" -ForegroundColor Green
-        }
-        
-        # Verify installation
-        $RequiredFiles = @(
-            "certs\milvus\server.key", "certs\milvus\server.crt",
-            "certs\etcd\server.key", "certs\etcd\server.crt",
-            "certs\minio\server.key", "certs\minio\server.crt"
-        )
-        $AllFilesExist = $true
-        foreach ($File in $RequiredFiles) {
-            if (-not (Test-Path $File)) {
-                Write-Host "Missing required file: $File" -ForegroundColor Red
-                $AllFilesExist = $false
-            }
-        }
-        
-        if ($AllFilesExist) {
-            Write-Host "CA-provided certificates installed successfully" -ForegroundColor Green
-            return $true
-        } else {
-            throw "Not all required certificate files were installed"
-        }
-    } catch {
-        Write-Host "CA certificate installation failed: $($_.Exception.Message)" -ForegroundColor Red
-        return $false
-    }
-}
-
-# Function to enable SSL in configuration
-function Enable-SSL {
-    Write-Host "Enabling SSL in Milvus configuration..." -ForegroundColor White
-    
-    # Update .env file
-    if (Test-Path ".env") {
-        $EnvContent = Get-Content ".env" -Raw
-        $EnvContent = $EnvContent -replace "ENABLE_SSL=false", "ENABLE_SSL=true"
-        # Attu forces TLS when ATTU_ROOT_CERT_PATH is set; see the attu service in docker-compose.yml
-        $EnvContent = $EnvContent -replace "(?m)^ATTU_[A-Z_]+_PATH=[^\r\n]*\r?\n?", ""
-        $EnvContent = $EnvContent.TrimEnd() + "`r`nATTU_ROOT_CERT_PATH=/app/tls/ca.pem`r`nATTU_PRIVATE_KEY_PATH=/app/tls/client.key`r`nATTU_CERT_CHAIN_PATH=/app/tls/client.pem`r`n"
-        Set-Content -Path ".env" -Value $EnvContent
-        Write-Host "SSL enabled in .env file" -ForegroundColor Green
-    }
-    
-    # Update milvus.yaml configuration
-    if (Test-Path "config\milvus.yaml") {
-        $ConfigContent = Get-Content "config\milvus.yaml" -Raw
-        
-        # Update MinIO SSL setting
-        $ConfigContent = $ConfigContent -replace "useSSL: false", "useSSL: true"
-        
-        # Add TLS configuration if not present
-        if ($ConfigContent -notmatch "tls:") {
-            $TLSConfig = @"
-
-# SSL Configuration
-tls:
-  serverPemPath: /milvus/certs/server.crt
-  serverKeyPath: /milvus/certs/server.key
-  caPemPath: /milvus/certs/trusted/ca.crt
-"@
-            $ConfigContent += $TLSConfig
-        }
-        
-        Set-Content -Path "config\milvus.yaml" -Value $ConfigContent
-        Write-Host "SSL enabled in milvus.yaml" -ForegroundColor Green
-    }
-    
-    # Update docker-compose.yml
-    if (Test-Path "docker-compose.yml") {
-        $ComposeContent = Get-Content "docker-compose.yml" -Raw
-        
-        # Add SSL certificate volumes for etcd
-        if ($ComposeContent -notmatch "certs/etcd") {
-            $ComposeContent = $ComposeContent -replace '(\s+- \.\/milvus-data\/etcd:\/etcd)', "`$1`n      - ./certs/etcd:/etcd/certs"
-        }
-        
-        # Add SSL certificate volumes for MinIO
-        if ($ComposeContent -notmatch "certs/minio") {
-            $ComposeContent = $ComposeContent -replace '(\s+- \.\/milvus-data\/minio:\/minio_data)', "`$1`n      - ./certs/minio:/minio/certs"
-        }
-        
-        # Add SSL certificate volumes for Milvus standalone
-        if ($ComposeContent -notmatch "certs/milvus") {
-            $ComposeContent = $ComposeContent -replace '(\s+- \.\/milvus-data\/milvus:\/var\/lib\/milvus)', "`$1`n      - ./certs/milvus:/milvus/certs"
-        }
-        
-        # Add SSL environment variables for Milvus standalone
-        $SSLEnvVars = @"
-      # SSL Configuration
-      - MILVUS_TLS_MODE=2
-      - MILVUS_TLS_CERT_PATH=/milvus/certs/server.crt
-      - MILVUS_TLS_KEY_PATH=/milvus/certs/server.key
-      - MILVUS_TLS_CA_PATH=/milvus/certs/trusted/ca.crt"@
-        
-        if ($ComposeContent -notmatch "MILVUS_TLS_MODE") {
-            $ComposeContent = $ComposeContent -replace '(\s+COMMON_SECURITY_DEFAULTROOTPASSWORD: \$\{MILVUS_ROOT_PASSWORD:-Milvus\})', "`$1`n$SSLEnvVars"
-        }
-        
-        # Update MinIO to use HTTPS
-        if ($ComposeContent -match "minio:") {
-            $ComposeContent = $ComposeContent -replace '(MINIO_ROOT_PASSWORD: \$\{MINIO_ROOT_PASSWORD:-minioadmin\})', "`$1`n      MINIO_SERVER_URL: https://minio:9000"
-        }
-        
-        Set-Content -Path "docker-compose.yml" -Value $ComposeContent
-        Write-Host "SSL enabled in docker-compose.yml" -ForegroundColor Green
-    }
-}
-
-# Function to disable SSL in configuration
-function Disable-SSL {
-    Write-Host "Disabling SSL in Milvus configuration..." -ForegroundColor White
-    
-    # Update .env file
-    if (Test-Path ".env") {
-        $EnvContent = Get-Content ".env" -Raw
-        $EnvContent = $EnvContent -replace "ENABLE_SSL=true", "ENABLE_SSL=false"
-        $EnvContent = $EnvContent -replace "(?m)^(ATTU_[A-Z_]+_PATH)=[^\r\n]*", '$1='
-        Set-Content -Path ".env" -Value $EnvContent
-        Write-Host "SSL disabled in .env file" -ForegroundColor Green
-    }
-    
-    # Update milvus.yaml configuration
-    if (Test-Path "config\milvus.yaml") {
-        $ConfigContent = Get-Content "config\milvus.yaml" -Raw
-        
-        # Update MinIO SSL setting
-        $ConfigContent = $ConfigContent -replace "useSSL: true", "useSSL: false"
-        
-        # Remove TLS configuration
-        $ConfigContent = $ConfigContent -replace '(?s)\n# SSL Configuration.*?caPemPath: \/milvus\/certs\/trusted\/ca\.crt', ""
-        
-        Set-Content -Path "config\milvus.yaml" -Value $ConfigContent
-        Write-Host "SSL disabled in milvus.yaml" -ForegroundColor Green
-    }
-    
-    # Update docker-compose.yml
-    if (Test-Path "docker-compose.yml") {
-        $ComposeContent = Get-Content "docker-compose.yml" -Raw
-        
-        # Remove SSL certificate volumes
-        $ComposeContent = $ComposeContent -replace '\s+- \.\/certs\/milvus:\/milvus\/certs\n', ""
-        $ComposeContent = $ComposeContent -replace '\s+- \.\/certs\/etcd:\/etcd\/certs\n', ""
-        $ComposeContent = $ComposeContent -replace '\s+- \.\/certs\/minio:\/minio\/certs\n', ""
-        
-        # Remove SSL environment variables
-        $ComposeContent = $ComposeContent -replace '(?s)\s+# SSL Configuration.*?- MILVUS_TLS_CA_PATH=\/milvus\/certs\/trusted\/ca\.crt', ""
-        
-        Set-Content -Path "docker-compose.yml" -Value $ComposeContent
-        Write-Host "SSL disabled in docker-compose.yml" -ForegroundColor Green
-    }
-}
-
-# Function to show SSL status
-function Show-SSLStatus {
-    Write-Host "SSL Certificate Status:" -ForegroundColor White
-    Write-Host "======================" -ForegroundColor Gray
-    
-    # Check if certificates exist in tls folder (current structure)
-    $CertFiles = @(
-        @{Path="tls\server.key"; Name="Server Private Key"},
-        @{Path="tls\server.pem"; Name="Server Certificate"},
-        @{Path="tls\client.key"; Name="Client Private Key"},
-        @{Path="tls\client.pem"; Name="Client Certificate"},
-        @{Path="tls\ca.pem"; Name="CA Certificate"},
-        @{Path="tls\ca.key"; Name="CA Private Key"}
-    )
-    
-    $AllCertsExist = $true
-    
-    foreach ($CertFile in $CertFiles) {
-        if (Test-Path $CertFile.Path) {
-            $FileInfo = Get-Item $CertFile.Path
-            Write-Host "$($CertFile.Name) - $($FileInfo.Length) bytes - Created: $($FileInfo.LastWriteTime)" -ForegroundColor Green
-        } else {
-            Write-Host "$($CertFile.Name) - Missing" -ForegroundColor Red
-            $AllCertsExist = $false
-        }
-    }
-    
-    # Show certificate expiry information
-    if ($AllCertsExist) {
-        Write-Host ""
-        Write-Host "Certificate Expiry:" -ForegroundColor White
-        Write-Host "==================" -ForegroundColor Gray
-        
-        try {
-            # Check Milvus certificate expiry
-            $MilvusExpiryInfo = docker run --rm -v "${PWD}\certs:/certs" -w /certs alpine/openssl x509 -in milvus/server.crt -noout -dates
-            if ($MilvusExpiryInfo) {
-                $NotAfterLine = $MilvusExpiryInfo | Where-Object { $_ -match "notAfter=" }
-                if ($NotAfterLine) {
-                    $ExpiryDateStr = ($NotAfterLine -split "notAfter=")[1]
-                    Write-Host "Milvus Certificate Expires: $ExpiryDateStr" -ForegroundColor White
-                }
-            }
-            
-            # Check etcd certificate expiry
-            $EtcdExpiryInfo = docker run --rm -v "${PWD}\certs:/certs" -w /certs alpine/openssl x509 -in etcd/server.crt -noout -dates
-            if ($EtcdExpiryInfo) {
-                $NotAfterLine = $EtcdExpiryInfo | Where-Object { $_ -match "notAfter=" }
-                if ($NotAfterLine) {
-                    $ExpiryDateStr = ($NotAfterLine -split "notAfter=")[1]
-                    Write-Host "etcd Certificate Expires: $ExpiryDateStr" -ForegroundColor White
-                }
-            }
-            
-            # Check MinIO certificate expiry
-            $MinioExpiryInfo = docker run --rm -v "${PWD}\certs:/certs" -w /certs alpine/openssl x509 -in minio/server.crt -noout -dates
-            if ($MinioExpiryInfo) {
-                $NotAfterLine = $MinioExpiryInfo | Where-Object { $_ -match "notAfter=" }
-                if ($NotAfterLine) {
-                    $ExpiryDateStr = ($NotAfterLine -split "notAfter=")[1]
-                    Write-Host "MinIO Certificate Expires: $ExpiryDateStr" -ForegroundColor White
-                }
-            }
-        } catch {
-            Write-Host "Could not check certificate expiry" -ForegroundColor Yellow
-        }
-    }
-    
-    # Check configuration status
-    Write-Host ""
-    Write-Host "Configuration Status:" -ForegroundColor White
-    Write-Host "====================" -ForegroundColor Gray
-    
-    if (Test-Path ".env") {
-        $EnvContent = Get-Content ".env" -Raw
-        if ($EnvContent -match "ENABLE_SSL=true") {
-            Write-Host "SSL enabled in environment" -ForegroundColor Green
-        } else {
-            Write-Host "SSL disabled in environment" -ForegroundColor Red
-        }
-    }
-    
-    if (Test-Path "config\milvus.yaml") {
-        $ConfigContent = Get-Content "config\milvus.yaml" -Raw
-        if ($ConfigContent -match "useSSL: true") {
-            Write-Host "MinIO SSL enabled" -ForegroundColor Green
-        } else {
-            Write-Host "MinIO SSL disabled" -ForegroundColor Red
-        }
-        
-        if ($ConfigContent -match "tls:") {
-            Write-Host "Milvus TLS configuration present" -ForegroundColor Green
-        } else {
-            Write-Host "Milvus TLS configuration missing" -ForegroundColor Red
-        }
-    }
-    
-    if (Test-Path "docker-compose.yml") {
-        $ComposeContent = Get-Content "docker-compose.yml" -Raw
-        if ($ComposeContent -match "MILVUS_TLS_MODE=2") {
-            Write-Host "Milvus TLS mode enabled" -ForegroundColor Green
-        } else {
-            Write-Host "Milvus TLS mode disabled" -ForegroundColor Red
-        }
-    }
-}
-
-# Main script logic
 switch ($Action) {
     "generate" {
-        if (-not (Test-Docker)) { exit 1 }
-        
-        if ((Test-Path "certs\milvus\server.crt") -and -not $Force) {
-            Write-Host "SSL certificates already exist!" -ForegroundColor Red
-            Write-Host "Use -Force to overwrite existing certificates." -ForegroundColor Yellow
-            exit 1
+        if (-not (Test-Docker)) { Exit-Script 1 }
+        if ((Test-Path (Join-Path $TlsDir "server.pem")) -and -not $Force) {
+            Write-Host "SSL certificates already exist in tls\. Use -Force to replace them (they are backed up first)." -ForegroundColor Red
+            Exit-Script 1
         }
-        
-        if (Generate-SSLCertificates -Domain $Domain -ValidDays $ValidDays) {
-            Write-Host ""
-            Write-Host "SSL certificates generated successfully!" -ForegroundColor Green
-            Write-Host "Domain: $Domain" -ForegroundColor White
-            Write-Host "Valid for: $ValidDays days" -ForegroundColor White
-            Write-Host ""
-            Write-Host "Use 'manage-ssl.ps1 enable' to activate SSL in Milvus." -ForegroundColor Cyan
+        New-Item -ItemType Directory -Force -Path $TlsDir | Out-Null
+        Backup-Certificates
+        try {
+            Write-Host "Generating CA and certificates for $Domain ($ValidDays days)..." -ForegroundColor White
+            # The CA gets 10 years like install.ps1, so renew can re-issue leaf certificates under it
+            Invoke-OpenSSL genrsa -out ca.key 2048
+            Invoke-OpenSSL req -x509 -new -key ca.key -sha256 -days 3650 -out ca.pem -subj "/O=Milvus/CN=Milvus CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=keyCertSign,cRLSign"
+            New-LeafCertificates $Domain $ValidDays
+        } catch {
+            Write-Host "Certificate generation failed: $($_.Exception.Message)" -ForegroundColor Red
+            Exit-Script 1
         }
+        Write-Host "Certificates generated in tls\. Run '.\manage-ssl.ps1 enable' to switch SSL on." -ForegroundColor Green
     }
-    
+
     "install-ca" {
-        if (-not $ServerCertPath -or -not $ServerKeyPath) {
-            Write-Host "Server certificate and private key paths are required!" -ForegroundColor Red
-            Write-Host "Use -ServerCertPath and -ServerKeyPath parameters." -ForegroundColor Yellow
-            exit 1
+        if (-not $CACertPath -or -not $ServerCertPath -or -not $ServerKeyPath) {
+            Write-Host "-CACertPath, -ServerCertPath and -ServerKeyPath are all required." -ForegroundColor Red
+            Write-Host "Attu verifies Milvus against the CA certificate, so it is needed even for a public CA." -ForegroundColor Yellow
+            Exit-Script 1
         }
-        
-        if (Install-CACertificates -CACertPath $CACertPath -CAKeyPath $CAKeyPath -ServerCertPath $ServerCertPath -ServerKeyPath $ServerKeyPath) {
-            Write-Host ""
-            Write-Host "CA-provided certificates installed successfully!" -ForegroundColor Green
-            Write-Host ""
-            Write-Host "Use 'manage-ssl.ps1 enable' to activate SSL in Milvus." -ForegroundColor Cyan
+        foreach ($p in $CACertPath, $ServerCertPath, $ServerKeyPath) {
+            if (-not (Test-Path $p)) { Write-Host "File not found: $p" -ForegroundColor Red; Exit-Script 1 }
         }
+        New-Item -ItemType Directory -Force -Path $TlsDir | Out-Null
+        Backup-Certificates
+        try {
+            Copy-Item -Path $CACertPath -Destination (Join-Path $TlsDir "ca.pem") -Force -ErrorAction Stop
+            Copy-Item -Path $ServerCertPath -Destination (Join-Path $TlsDir "server.pem") -Force -ErrorAction Stop
+            Copy-Item -Path $ServerKeyPath -Destination (Join-Path $TlsDir "server.key") -Force -ErrorAction Stop
+        } catch {
+            Write-Host "Copying the certificates failed: $($_.Exception.Message). The previous ones are in the backup folder above." -ForegroundColor Red
+            Exit-Script 1
+        }
+        # No client certificate comes with CA-issued certificates: Milvus runs one-way TLS (tlsMode 1),
+        # so Attu needs only the CA. Old self-signed client files would not match the new CA.
+        Remove-Item (Join-Path $TlsDir "client.pem"), (Join-Path $TlsDir "client.key"), (Join-Path $TlsDir "ca.key") -ErrorAction SilentlyContinue
+        Write-Host "Certificates installed in tls\. Run '.\manage-ssl.ps1 enable' to switch SSL on." -ForegroundColor Green
     }
-    
+
     "enable" {
-        if (-not (Test-Path "certs\milvus\server.crt") -or -not (Test-Path "certs\etcd\server.crt") -or -not (Test-Path "certs\minio\server.crt")) {
-            Write-Host "SSL certificates not found!" -ForegroundColor Red
-            Write-Host "Run 'manage-ssl.ps1 generate' or 'manage-ssl.ps1 install-ca' first." -ForegroundColor Yellow
-            exit 1
+        if (-not (Test-CertFiles)) {
+            Write-Host "tls\ca.pem, tls\server.pem and tls\server.key are needed. Run 'generate' or 'install-ca' first." -ForegroundColor Red
+            Exit-Script 1
         }
-        
-        Enable-SSL
-        Restart-Milvus
-        
+        if (-not (Test-Path $EnvFile) -or -not (Test-Path $UserYaml)) {
+            Write-Host ".env or user.yaml not found in $Root. Run install.ps1 first." -ForegroundColor Red
+            Exit-Script 1
+        }
+        Set-EnvValue "ENABLE_SSL" "true"
+        # Attu turns TLS on when ATTU_ROOT_CERT_PATH is set (see the attu service in docker-compose.yml).
+        # The client pair is only passed when it exists (generate makes one, install-ca doesn't).
+        Set-EnvValue "ATTU_ROOT_CERT_PATH" "/app/tls/ca.pem"
+        $ClientKey = ""; $ClientChain = ""
+        if ((Test-Path (Join-Path $TlsDir "client.pem")) -and (Test-Path (Join-Path $TlsDir "client.key"))) {
+            $ClientKey = "/app/tls/client.key"; $ClientChain = "/app/tls/client.pem"
+        }
+        Set-EnvValue "ATTU_PRIVATE_KEY_PATH" $ClientKey
+        Set-EnvValue "ATTU_CERT_CHAIN_PATH" $ClientChain
+        Set-MilvusTls $true
+        Write-NginxConfig $true $Domain
+        Write-Host "Updated .env, user.yaml and nginx.conf for SSL" -ForegroundColor Green
+        if (-not (Apply-Changes)) { Exit-Script 1 }
         Write-Host ""
-        Write-Host "SSL enabled successfully!" -ForegroundColor Green
-        Write-Host "Milvus gRPC API: localhost:19530 (TLS encrypted)" -ForegroundColor White
-        Write-Host "Milvus HTTP API: localhost:9091 (HTTPS)" -ForegroundColor White
-        Write-Host "MinIO Console: https://localhost:9001 (HTTPS)" -ForegroundColor White
-        Write-Host "Connect using SSL/TLS with your Milvus client." -ForegroundColor Cyan
+        Write-Host "SSL enabled." -ForegroundColor Green
+        Write-Host "Attu: https on the port mapped to 443 in docker-compose.yml" -ForegroundColor White
+        Write-Host "Milvus gRPC on 19530 now needs TLS; clients verify it with tls\ca.pem (server name $Domain)." -ForegroundColor White
     }
-    
+
     "disable" {
-        Disable-SSL
-        Restart-Milvus
-        
+        if (-not (Test-Path $EnvFile) -or -not (Test-Path $UserYaml)) {
+            Write-Host ".env or user.yaml not found in $Root. Run install.ps1 first." -ForegroundColor Red
+            Exit-Script 1
+        }
+        Set-EnvValue "ENABLE_SSL" "false"
+        foreach ($k in "ATTU_ROOT_CERT_PATH", "ATTU_PRIVATE_KEY_PATH", "ATTU_CERT_CHAIN_PATH") { Set-EnvValue $k "" }
+        Set-MilvusTls $false
+        Write-NginxConfig $false $Domain
+        Write-Host "Updated .env, user.yaml and nginx.conf for plain HTTP (certificates in tls\ are kept)" -ForegroundColor Green
+        if (-not (Apply-Changes)) { Exit-Script 1 }
         Write-Host ""
-        Write-Host "SSL disabled successfully!" -ForegroundColor Green
-        Write-Host "Milvus will only accept unencrypted connections." -ForegroundColor Yellow
-        Write-Host "gRPC API: localhost:19530" -ForegroundColor White
-        Write-Host "HTTP API: localhost:9091" -ForegroundColor White
-        Write-Host "MinIO Console: http://localhost:9001" -ForegroundColor White
+        Write-Host "SSL disabled. Attu: http on the port mapped to 80; Milvus gRPC on 19530 without TLS." -ForegroundColor Green
     }
-    
+
     "status" {
-        Show-SSLStatus
+        Write-Host "Certificates in tls\:" -ForegroundColor White
+        foreach ($f in "ca.pem", "ca.key", "server.pem", "server.key", "client.pem", "client.key") {
+            $p = Join-Path $TlsDir $f
+            if (Test-Path $p) {
+                Write-Host "  $f  $((Get-Item $p).Length) bytes" -ForegroundColor Green
+            } else {
+                Write-Host "  $f  missing" -ForegroundColor Gray
+            }
+        }
+        if ((Test-Path (Join-Path $TlsDir "server.pem")) -and (Test-Docker)) {
+            $End = docker run --rm -v "${TlsDir}:/tls" -w /tls alpine/openssl x509 -in server.pem -noout -enddate
+            Write-Host "  server.pem expires: $(($End -split '=', 2)[1])" -ForegroundColor White
+        }
+        Write-Host ""
+        Write-Host "Configuration:" -ForegroundColor White
+        Write-Host "  .env ENABLE_SSL:           $(Get-EnvValue 'ENABLE_SSL')" -ForegroundColor White
+        Write-Host "  .env ATTU_ROOT_CERT_PATH:  $(Get-EnvValue 'ATTU_ROOT_CERT_PATH')" -ForegroundColor White
+        $MilvusTls = "off"
+        if ((Test-Path $UserYaml) -and ((Read-Text $UserYaml) -match "(?m)^\s+tlsMode:\s*[12]")) { $MilvusTls = "on" }
+        Write-Host "  user.yaml Milvus TLS:      $MilvusTls" -ForegroundColor White
+        $NginxTls = "off"
+        if ((Test-Path $NginxConf) -and ((Read-Text $NginxConf) -match "listen 443 ssl")) { $NginxTls = "on" }
+        Write-Host "  nginx.conf HTTPS:          $NginxTls" -ForegroundColor White
     }
-    
+
     "renew" {
-        if (-not (Test-Docker)) { exit 1 }
-        
-        if (-not (Test-Path "certs\milvus\server.crt")) {
-            Write-Host "No existing certificates to renew!" -ForegroundColor Red
-            Write-Host "Run 'manage-ssl.ps1 generate' to create new certificates." -ForegroundColor Yellow
-            exit 1
+        if (-not (Test-Docker)) { Exit-Script 1 }
+        if (-not (Test-Path (Join-Path $TlsDir "ca.key")) -or -not (Test-Path (Join-Path $TlsDir "ca.pem"))) {
+            Write-Host "No self-signed CA in tls\ (ca.pem and ca.key) to renew from." -ForegroundColor Red
+            Write-Host "Run 'generate -Force' for a new CA, or 'install-ca' with new CA-issued certificates." -ForegroundColor Yellow
+            Exit-Script 1
         }
-        
-        Write-Host "Renewing SSL certificates..." -ForegroundColor White
-        
-        # Backup existing certificates
-        $BackupDir = "certs\backup-$(Get-Date -Format 'yyyyMMdd_HHmmss')"
-        New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
-        Copy-Item -Path "certs\milvus\*" -Destination "$BackupDir\milvus\" -Recurse -Force -ErrorAction SilentlyContinue
-        Copy-Item -Path "certs\etcd\*" -Destination "$BackupDir\etcd\" -Recurse -Force -ErrorAction SilentlyContinue
-        Copy-Item -Path "certs\minio\*" -Destination "$BackupDir\minio\" -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host "Existing certificates backed up to: $BackupDir" -ForegroundColor Green
-        
-        if (Generate-SSLCertificates -Domain $Domain -ValidDays $ValidDays) {
-            Restart-Milvus
-            Write-Host ""
-            Write-Host "SSL certificates renewed successfully!" -ForegroundColor Green
-            Write-Host "Domain: $Domain" -ForegroundColor White
-            Write-Host "Valid for: $ValidDays days" -ForegroundColor White
+        Backup-Certificates
+        try {
+            Write-Host "Re-issuing server and client certificates for $Domain ($ValidDays days)..." -ForegroundColor White
+            New-LeafCertificates $Domain $ValidDays
+        } catch {
+            Write-Host "Renewal failed: $($_.Exception.Message)" -ForegroundColor Red
+            Exit-Script 1
         }
+        if ((Get-EnvValue "ENABLE_SSL") -eq "true") {
+            if (-not (Apply-Changes)) { Exit-Script 1 }
+        }
+        Write-Host "Certificates renewed. The CA is unchanged, so clients that trust tls\ca.pem keep working." -ForegroundColor Green
     }
 }
 
@@ -531,5 +369,4 @@ Write-Host ""
 Write-Host "SSL management completed!" -ForegroundColor Green
 Write-Host "==================================================================" -ForegroundColor Cyan
 
-# Return to management directory
-Set-Location management
+Pop-Location

@@ -1,3 +1,7 @@
+# Restores the Milvus data volumes (milvus-etcd-data, milvus-minio-data, milvus-standalone-data)
+# from a backup in milvus-data\backups. Accepts backups made by backup.ps1 (volumes.tar.gz) and
+# older folder backups (etcd\, minio\, milvus\ folders) made before the move to volumes.
+
 # Change to parent directory (milvus folder)
 Set-Location ..
 
@@ -31,6 +35,13 @@ if ($selection -notmatch '^\d+$' -or [int]$selection -ge $backups.Count) {
 $selectedBackup = $backups[[int]$selection]
 $BACKUP_PATH = $selectedBackup.FullName
 
+$HasArchive = Test-Path "$BACKUP_PATH\volumes.tar.gz"
+$HasFolders = (Test-Path "$BACKUP_PATH\etcd") -and (Test-Path "$BACKUP_PATH\minio") -and (Test-Path "$BACKUP_PATH\milvus")
+if (-not $HasArchive -and -not $HasFolders) {
+    Write-Host "That backup has neither volumes.tar.gz nor etcd, minio and milvus folders." -ForegroundColor Red
+    exit 1
+}
+
 # Show confirmation
 Write-Host "`n============================================" -ForegroundColor Red
 Write-Host "WARNING: This will OVERWRITE current data!" -ForegroundColor Red
@@ -44,9 +55,14 @@ if ($confirmation -ne 'yes') {
     exit
 }
 
-# Stop services
+# Stop services (containers only; the volumes are kept)
 Write-Host "`nStopping services..." -ForegroundColor Cyan
 docker-compose down
+# Creates the containers and the named volumes if they don't exist yet (a restore onto a new machine)
+docker-compose create
+
+# One-off container of the standalone service (it has bash and tar) with all three volumes mounted
+$VolumeArgs = @("-v", "milvus-etcd-data:/v/etcd", "-v", "milvus-minio-data:/v/minio", "-v", "milvus-standalone-data:/v/milvus")
 
 # Create rollback backup BEFORE restoring (unless already restoring from a rollback)
 if ($selectedBackup.Name -notlike "*_ROLLBACK") {
@@ -55,10 +71,16 @@ if ($selectedBackup.Name -notlike "*_ROLLBACK") {
 
     Write-Host "Creating rollback backup..." -ForegroundColor Cyan
     New-Item -ItemType Directory -Force -Path $ROLLBACK_DIR | Out-Null
+    $RollbackHostPath = (Resolve-Path $ROLLBACK_DIR).Path
 
-    Copy-Item -Path "milvus-data\etcd" -Destination "$ROLLBACK_DIR\etcd" -Recurse -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path "milvus-data\minio" -Destination "$ROLLBACK_DIR\minio" -Recurse -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path "milvus-data\milvus" -Destination "$ROLLBACK_DIR\milvus" -Recurse -Force -ErrorAction SilentlyContinue
+    docker-compose run --rm --no-deps -T @VolumeArgs -v "${RollbackHostPath}:/backup" --entrypoint bash standalone `
+        -c "tar -czf /backup/volumes.tar.gz -C /v etcd minio milvus"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Rollback backup FAILED, nothing was restored. Starting services again." -ForegroundColor Red
+        docker-compose up -d
+        Set-Location management
+        exit 1
+    }
     Copy-Item -Path "docker-compose.yml" -Destination "$ROLLBACK_DIR\" -Force -ErrorAction SilentlyContinue
 
     Write-Host "Rollback backup saved to: $ROLLBACK_DIR" -ForegroundColor Magenta
@@ -66,20 +88,24 @@ if ($selectedBackup.Name -notlike "*_ROLLBACK") {
     Write-Host "Restoring from a rollback - skipping rollback creation." -ForegroundColor Yellow
 }
 
-# Remove current data
-Write-Host "Removing current data..." -ForegroundColor Cyan
-Remove-Item -Path "milvus-data\etcd" -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -Path "milvus-data\minio" -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -Path "milvus-data\milvus" -Recurse -Force -ErrorAction SilentlyContinue
-
-# Restore from backup
-Write-Host "Restoring data..." -ForegroundColor Cyan
-Copy-Item -Path "$BACKUP_PATH\etcd" -Destination "milvus-data\etcd" -Recurse -Force
-Copy-Item -Path "$BACKUP_PATH\minio" -Destination "milvus-data\minio" -Recurse -Force
-Copy-Item -Path "$BACKUP_PATH\milvus" -Destination "milvus-data\milvus" -Recurse -Force
+# Read the whole archive first so a damaged one changes nothing, then empty the volumes and fill
+# them from the archive or the old-style folders.
+# etcd wants its data directory to be 0700.
+Write-Host "Removing current data and restoring..." -ForegroundColor Cyan
+$RestoreScript = 'set -e; if [ -f /src/volumes.tar.gz ]; then tar -tzf /src/volumes.tar.gz > /dev/null || { echo Backup archive is damaged, nothing was changed; exit 1; }; fi; ' +
+    'for d in etcd minio milvus; do find /v/$d -mindepth 1 -delete; done; ' +
+    'if [ -f /src/volumes.tar.gz ]; then tar -xzf /src/volumes.tar.gz -C /v; ' +
+    'else for d in etcd minio milvus; do cp -a /src/$d/. /v/$d/; done; fi; chmod 700 /v/etcd'
+docker-compose run --rm --no-deps -T @VolumeArgs -v "${BACKUP_PATH}:/src:ro" --entrypoint bash standalone -c $RestoreScript
+$RestoreExit = $LASTEXITCODE
 
 # Optionally restore configuration files
-if (Test-Path "$BACKUP_PATH\docker-compose.yml") {
+# A docker-compose.yml from before the move to volumes points at the old milvus-data folders, so
+# restoring it would start Milvus on those instead of the data just restored. Only offer newer ones.
+$BackupCompose = "$BACKUP_PATH\docker-compose.yml"
+if ($RestoreExit -eq 0 -and (Test-Path $BackupCompose) -and -not (Select-String -Path $BackupCompose -SimpleMatch "milvus-etcd-data" -Quiet)) {
+    Write-Host "Not offering the backup's docker-compose.yml: it predates the move to Docker volumes." -ForegroundColor Yellow
+} elseif ($RestoreExit -eq 0 -and (Test-Path $BackupCompose)) {
     Write-Host "Restore docker-compose.yml? (y/n): " -NoNewline -ForegroundColor Yellow
     $restoreConfig = Read-Host
     if ($restoreConfig -eq 'y') {
@@ -91,6 +117,17 @@ if (Test-Path "$BACKUP_PATH\docker-compose.yml") {
 # Restart services
 Write-Host "`nStarting services..." -ForegroundColor Cyan
 docker-compose up -d
+
+# Return to management directory
+Set-Location management
+
+if ($RestoreExit -ne 0) {
+    Write-Host "`nRestore FAILED (exit code $RestoreExit)." -ForegroundColor Red
+    if ($selectedBackup.Name -notlike "*_ROLLBACK") {
+        Write-Host "Your data before the restore is in: $ROLLBACK_DIR (restore it with this script)" -ForegroundColor Magenta
+    }
+    exit 1
+}
 
 Write-Host "`n============================================" -ForegroundColor Green
 Write-Host "Restore completed successfully!" -ForegroundColor Green

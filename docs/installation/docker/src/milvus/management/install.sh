@@ -147,7 +147,8 @@ fi
 
 # Create directories
 echo "Creating directory structure..."
-DIRECTORIES=("milvus-data" "milvus-data/backups" "milvus-data/etcd" "milvus-data/milvus" "milvus-data/minio" "tls")
+# etcd, MinIO and Milvus data are Docker named volumes (see docker-compose.yml); only backups live here
+DIRECTORIES=("milvus-data" "milvus-data/backups" "tls")
 for dir in "${DIRECTORIES[@]}"; do
     mkdir -p "$dir"
     print_color "$GREEN" "Created directory: $dir"

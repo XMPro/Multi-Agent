@@ -7,7 +7,7 @@ services:
       - ETCD_AUTO_COMPACTION_RETENTION=1000
       - ETCD_QUOTA_BACKEND_BYTES=4294967296
     volumes:
-      - ./milvus-data/etcd:/etcd
+      - etcd-data:/etcd
     command: ["etcd", "-advertise-client-urls=http://etcd:2379", "-listen-client-urls=http://0.0.0.0:2379", "--data-dir=/etcd"]
     restart: unless-stopped
     networks:
@@ -38,7 +38,7 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
     volumes:
-      - ./milvus-data/minio:/minio_data
+      - minio-data:/minio_data
     command: minio server /minio_data --console-address ":9001"
     ports:
       - "9000:9000"
@@ -83,7 +83,7 @@ services:
       COMMON_SECURITY_DEFAULTROOTPASSWORD: ${MILVUS_ROOT_PASSWORD:-Milvus}
       PROXY_GRPC_SERVERADDRESS: ""
     volumes:
-      - ./milvus-data/milvus:/var/lib/milvus
+      - milvus-data:/var/lib/milvus
       - ./user.yaml:/milvus/configs/user.yaml
       - ./tls:/milvus/tls:ro
     ports:
@@ -170,6 +170,20 @@ services:
       options:
         max-size: "100m"
         max-file: "3"
+
+# Data lives on Docker named volumes, not host folders. Docker Desktop: "Performance is much higher
+# when files are bind-mounted from the Linux filesystem" and avoid mounts "from Windows"
+# (https://docs.docker.com/desktop/features/wsl/best-practices/), and etcd "is very sensitive to disk
+# write latency" (https://etcd.io/docs/v3.6/op-guide/hardware/). Fixed names so the management
+# scripts can find them. Back up with management/backup.*, not by copying a folder. Installs that
+# still have data in milvus-data/etcd, minio and milvus: run management/migrate-to-volumes.* once.
+volumes:
+  etcd-data:
+    name: milvus-etcd-data
+  minio-data:
+    name: milvus-minio-data
+  milvus-data:
+    name: milvus-standalone-data
 
 networks:
   milvus-internal:

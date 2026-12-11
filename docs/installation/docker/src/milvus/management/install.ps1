@@ -69,11 +69,9 @@ try {
 # Create directory structure
 Write-Host "Creating directory structure..." -ForegroundColor White
 $Directories = @(
+    # etcd, MinIO and Milvus data are Docker named volumes (see docker-compose.yml); only backups live here
     "milvus-data",
     "milvus-data\backups",
-    "milvus-data\etcd",
-    "milvus-data\milvus",
-    "milvus-data\minio",
     "tls"
 )
 

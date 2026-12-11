@@ -77,6 +77,8 @@ function Test-Docker {
 function Restart-Milvus {
     Write-Host "Restarting Milvus services to apply SSL changes..." -ForegroundColor Yellow
     docker-compose restart
+    # restart keeps a container's old environment, so recreate Attu to pick up the ATTU_* paths from .env
+    docker-compose up -d attu
     Start-Sleep -Seconds 15
     Write-Host "Milvus services restarted" -ForegroundColor Green
 }
@@ -203,6 +205,9 @@ function Enable-SSL {
     if (Test-Path ".env") {
         $EnvContent = Get-Content ".env" -Raw
         $EnvContent = $EnvContent -replace "ENABLE_SSL=false", "ENABLE_SSL=true"
+        # Attu forces TLS when ATTU_ROOT_CERT_PATH is set; see the attu service in docker-compose.yml
+        $EnvContent = $EnvContent -replace "(?m)^ATTU_[A-Z_]+_PATH=[^\r\n]*\r?\n?", ""
+        $EnvContent = $EnvContent.TrimEnd() + "`r`nATTU_ROOT_CERT_PATH=/app/tls/ca.pem`r`nATTU_PRIVATE_KEY_PATH=/app/tls/client.key`r`nATTU_CERT_CHAIN_PATH=/app/tls/client.pem`r`n"
         Set-Content -Path ".env" -Value $EnvContent
         Write-Host "SSL enabled in .env file" -ForegroundColor Green
     }
@@ -280,6 +285,7 @@ function Disable-SSL {
     if (Test-Path ".env") {
         $EnvContent = Get-Content ".env" -Raw
         $EnvContent = $EnvContent -replace "ENABLE_SSL=true", "ENABLE_SSL=false"
+        $EnvContent = $EnvContent -replace "(?m)^(ATTU_[A-Z_]+_PATH)=[^\r\n]*", '$1='
         Set-Content -Path ".env" -Value $EnvContent
         Write-Host "SSL disabled in .env file" -ForegroundColor Green
     }

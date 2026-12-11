@@ -331,7 +331,9 @@ Create a scheduled task to run backups automatically:
 ### Health Checks
 - Containers wait for dependencies to be healthy before starting
 - Prevents startup race conditions
-- Auto-restarts on failure with `restart: unless-stopped`
+- Auto-restarts on failure with `restart: unless-stopped` (Milvus too: it exits by design when it loses etcd, and it now keeps retrying until etcd is back, also after Docker restarts)
+- MinIO's healthcheck probes its liveness endpoint `/minio/health/live`, so Milvus waits for a MinIO that is really serving
+- The Attu nginx proxy resolves `attu` and `standalone` per request, so it stays up and returns 502 while Milvus or Attu is down, and recovers on its own once they are back
 
 ### Resource Limits
 - Prevents any single container from eating all system resources
@@ -432,6 +434,7 @@ docker-compose up -d
 ### Attu won't connect
 - Ensure Milvus is healthy first
 - Check connection string in Attu UI matches `milvus-standalone:19530`
+- `ENOENT: no such file or directory, open '/app/tls/ca.pem'`: Attu is set to use TLS but the certificates don't exist. Attu uses TLS whenever `ATTU_ROOT_CERT_PATH` is set in `.env`; it should be empty when `ENABLE_SSL=false` (the install and manage-ssl scripts set it), then run `docker compose up -d attu`
 
 ### Restore failed
 - Check if backup directory exists and contains all folders

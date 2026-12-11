@@ -71,16 +71,41 @@ The installation script automatically:
 ### Automatic SSL Configuration
 
 When you enable SSL during installation, the script:
-1. Generates self-signed certificates for all services (Milvus, etcd, MinIO)
-2. Configures milvus.yaml with TLS mode
-3. Updates docker-compose.yml with certificate mounts
-4. Sets up Attu to connect via SSL
+1. Generates a self-signed CA plus server and client certificates in `tls/` (`ca.pem`, `ca.key`, `server.pem`, `server.key`, `client.pem`, `client.key`)
+2. Turns on one-way TLS for Milvus in `user.yaml` (`common.security.tlsMode: 1` and a `tls:` block pointing at `/milvus/tls`)
+3. Writes `nginx.conf` from `management/templates/nginx-https.conf` (Attu and the CORS proxy over HTTPS)
+4. Sets `ENABLE_SSL=true` and Attu's `ATTU_ROOT_CERT_PATH`, `ATTU_PRIVATE_KEY_PATH`, `ATTU_CERT_CHAIN_PATH` in `.env`, so Attu connects to Milvus over TLS
+
+etcd and MinIO stay on plain connections inside the Docker network. `tls/` is always mounted into Milvus (`/milvus/tls`), nginx (`/etc/nginx/ssl`) and Attu (`/app/tls`).
+
+### Changing SSL after installation
+
+Use `management/manage-ssl.ps1` (Windows PowerShell 5.1 or PowerShell 7) or `management/manage-ssl.sh`:
+
+| Action | PowerShell | Bash |
+|---|---|---|
+| Make a self-signed CA and certificates | `.\manage-ssl.ps1 generate [-Domain name] [-ValidDays 365] [-Force]` | `./manage-ssl.sh generate [--domain name] [--days 365] [--force]` |
+| Use certificates you already have | `.\manage-ssl.ps1 install-ca -CACertPath ca.crt -ServerCertPath server.crt -ServerKeyPath server.key` | `./manage-ssl.sh install-ca --ca ca.crt --cert server.crt --key server.key` |
+| Switch SSL on and apply it | `.\manage-ssl.ps1 enable` | `./manage-ssl.sh enable` |
+| Switch SSL off and apply it | `.\manage-ssl.ps1 disable` | `./manage-ssl.sh disable` |
+| Show certificates and what is on | `.\manage-ssl.ps1 status` | `./manage-ssl.sh status` |
+| Re-issue server and client certificates from the same CA | `.\manage-ssl.ps1 renew` | `./manage-ssl.sh renew` |
+
+- The domain defaults to `SSL_DOMAIN` in `.env`, else `localhost`. The server certificate also covers `localhost`, `127.0.0.1` and `standalone`.
+- `generate`, `install-ca` and `renew` copy the current certificates to `tls/backup-<timestamp>/` first.
+- `install-ca` needs the CA certificate as well (Attu verifies Milvus against it). It sets no client certificate, which one-way TLS doesn't need.
+- `enable` and `disable` edit `.env`, `user.yaml` and `nginx.conf`, restart Milvus and wait until it is healthy, recreate Attu (a plain restart would keep its old environment) and restart nginx. `disable` keeps the certificates.
+- Certificates are made with the `alpine/openssl` image, like the installer.
 
 ### SSL Ports and Access
-- **Milvus gRPC API**: localhost:19530 (TLS encrypted when SSL enabled)
-- **Milvus HTTP API**: localhost:8080 (HTTPS when SSL enabled)
-- **MinIO Console**: https://localhost:9001 (HTTPS when SSL enabled)
-- **Attu Web UI**: http://localhost:8001 (connects to Milvus via SSL)
+Host ports as published in `docker-compose.yml`:
+- **Milvus gRPC API**: localhost:19530 (TLS when SSL is on)
+- **Milvus HTTP API**: localhost:9080 (HTTPS when SSL is on)
+- **Attu Web UI**: https://localhost:8001 when SSL is on, http://localhost:8002 when it is off
+- **Milvus HTTP API through the CORS proxy**: localhost:19531 (HTTPS when SSL is on)
+- **MinIO Console**: http://localhost:9001 (MinIO is not switched to TLS)
+
+With SSL on, nginx answers plain HTTP on port 80 (8002) with a redirect to `https://<host>/` without a port, so use the 8001 address directly unless you publish 443 as 443.
 
 ### Client Certificate Distribution
 
